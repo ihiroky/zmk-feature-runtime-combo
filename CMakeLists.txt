@@ -7,6 +7,7 @@ if(CONFIG_ZMK_RUNTIME_COMBO)
         if(CONFIG_ZMK_RUNTIME_COMBO_TEST)
             target_sources(app PRIVATE tests/studio/list_combos.c)
         endif()
+        target_sources_ifdef(CONFIG_ZMK_RUNTIME_COMBO_TEST_APPLY app PRIVATE tests/apply/apply_test.c)
 
         list(APPEND CMAKE_MODULE_PATH ${ZEPHYR_BASE}/modules/nanopb)
         include(nanopb)

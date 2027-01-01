@@ -12,7 +12,12 @@
 #include <pb_encode.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 #include <zephyr/sys/util.h>
+#include <drivers/behavior.h>
+#include <zmk/matrix.h>
+#include <zmk/studio/core.h>
 #include <zmk/studio/custom.h>
 
 #include <cormoran/runtime_combo/runtime_combo.h>
@@ -34,8 +39,19 @@ ZMK_RPC_CUSTOM_SUBSYSTEM(cormoran__runtime_combo, &runtime_combo_meta,
 
 ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(cormoran__runtime_combo, cormoran_runtime_combo_Response);
 
-static void set_error(cormoran_runtime_combo_Response *resp, const char *message) {
+BUILD_ASSERT(cormoran_runtime_combo_Request_size <=
+                 CONFIG_ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_REQUEST_PAYLOAD_MAX_BYTES,
+             "The largest request must fit the Studio custom request payload");
+
+#define API_VERSION 1
+
+/* Shorthand for cormoran_runtime_combo_ErrorCode_ERROR_CODE_*. */
+#define ERROR_CODE(name) cormoran_runtime_combo_ErrorCode_ERROR_CODE_##name
+
+static void set_error(cormoran_runtime_combo_Response *resp, cormoran_runtime_combo_ErrorCode code,
+                      const char *message) {
     cormoran_runtime_combo_ErrorResponse err = cormoran_runtime_combo_ErrorResponse_init_zero;
+    err.code = code;
     snprintf(err.message, sizeof(err.message), "%s", message);
     resp->which_response_type = cormoran_runtime_combo_Response_error_tag;
     resp->response_type.error = err;
@@ -43,6 +59,19 @@ static void set_error(cormoran_runtime_combo_Response *resp, const char *message
 
 static void set_errno_error(cormoran_runtime_combo_Response *resp, const char *op, int err) {
     cormoran_runtime_combo_ErrorResponse error = cormoran_runtime_combo_ErrorResponse_init_zero;
+    switch (err) {
+    case -EINVAL:
+    case -ERANGE:
+    case -ENODEV:
+    case -ENOENT:
+        error.code = ERROR_CODE(INVALID_ARGUMENT);
+        break;
+    case -ENOTSUP:
+        error.code = ERROR_CODE(UNSUPPORTED);
+        break;
+    default:
+        error.code = ERROR_CODE(UNSPECIFIED);
+    }
     snprintf(error.message, sizeof(error.message), "%s failed: %d", op, err);
     resp->which_response_type = cormoran_runtime_combo_Response_error_tag;
     resp->response_type.error = error;
@@ -87,35 +116,38 @@ static cormoran_runtime_combo_ComboSource combo_source(uint32_t index) {
     return cormoran_runtime_combo_ComboSource_COMBO_SOURCE_EMPTY;
 }
 
+static void combo_to_message(uint32_t index, const struct zmk_runtime_combo_config *combo,
+                             cormoran_runtime_combo_Combo *message) {
+    *message = (cormoran_runtime_combo_Combo)cormoran_runtime_combo_Combo_init_zero;
+    message->index = index;
+    message->enabled = combo->enabled;
+    message->layer_mask = combo->layer_mask;
+    message->key_positions_count = combo->key_position_len;
+    for (uint8_t i = 0; i < combo->key_position_len; i++) {
+        message->key_positions[i] = combo->key_positions[i];
+    }
+    message->timeout_ms = combo->timeout_ms;
+    message->require_prior_idle_ms = combo->require_prior_idle_ms;
+    message->slow_release_override = slow_release_override_to_proto(combo->slow_release_override);
+    message->source = combo_source(index);
+
+    zmk_runtime_combo_read_name(index, message->name, sizeof(message->name));
+
+    message->has_behavior = true;
+    if (combo->behavior.behavior_dev) {
+        message->behavior.behavior_id = zmk_behavior_get_local_id(combo->behavior.behavior_dev);
+        message->behavior.param1 = combo->behavior.param1;
+        message->behavior.param2 = combo->behavior.param2;
+    }
+}
+
 static int fill_combo_message(uint32_t index, cormoran_runtime_combo_Combo *message) {
     struct zmk_runtime_combo_config combo;
     int ret = zmk_runtime_combo_read(index, &combo);
     if (ret < 0) {
         return ret;
     }
-
-    *message = (cormoran_runtime_combo_Combo)cormoran_runtime_combo_Combo_init_zero;
-    message->index = index;
-    message->enabled = combo.enabled;
-    message->layer_mask = combo.layer_mask;
-    message->key_positions_count = combo.key_position_len;
-    for (uint8_t i = 0; i < combo.key_position_len; i++) {
-        message->key_positions[i] = combo.key_positions[i];
-    }
-    message->timeout_ms = combo.timeout_ms;
-    message->require_prior_idle_ms = combo.require_prior_idle_ms;
-    message->slow_release_override = slow_release_override_to_proto(combo.slow_release_override);
-    message->source = combo_source(index);
-
-    zmk_runtime_combo_read_name(index, message->name, sizeof(message->name));
-
-    message->has_behavior = true;
-    if (combo.behavior.behavior_dev) {
-        message->behavior.behavior_id = zmk_behavior_get_local_id(combo.behavior.behavior_dev);
-        message->behavior.param1 = combo.behavior.param1;
-        message->behavior.param2 = combo.behavior.param2;
-    }
-
+    combo_to_message(index, &combo, message);
     return 0;
 }
 
@@ -185,19 +217,147 @@ static int handle_list_combos(cormoran_runtime_combo_Response *resp) {
     return 0;
 }
 
+/* Read a slot for GetCombo and ApplyCombo, which also work on unused slots and on
+ * stored combos that cannot run. */
+static void read_slot(uint32_t index, struct zmk_runtime_combo_config *combo) {
+    *combo = (struct zmk_runtime_combo_config){0};
+    int ret = zmk_runtime_combo_read(index, combo);
+    if (ret == -EINVAL || zmk_runtime_combo_is_deleted(index)) {
+        *combo = (struct zmk_runtime_combo_config){0};
+    } else if (ret < 0) {
+        /* Only the behavior is missing. */
+        combo->behavior = (struct zmk_behavior_binding){0};
+    }
+}
+
+static void describe_combo(uint32_t index, cormoran_runtime_combo_Response *resp) {
+    struct zmk_runtime_combo_config combo;
+    read_slot(index, &combo);
+
+    resp->which_response_type = cormoran_runtime_combo_Response_get_combo_tag;
+    cormoran_runtime_combo_GetComboResponse *result = &resp->response_type.get_combo;
+    result->has_combo = true;
+    combo_to_message(index, &combo, &result->combo);
+    if (zmk_runtime_combo_is_deleted(index) && !zmk_runtime_combo_has_default(index)) {
+        result->combo.source = cormoran_runtime_combo_ComboSource_COMBO_SOURCE_EMPTY;
+    }
+    result->combo.revision = zmk_runtime_combo_revision(index);
+    result->combo.unsaved = zmk_runtime_combo_has_unsaved(index);
+}
+
 static int handle_get_combo(const cormoran_runtime_combo_GetComboRequest *req,
                             cormoran_runtime_combo_Response *resp) {
-    cormoran_runtime_combo_GetComboResponse result =
-        cormoran_runtime_combo_GetComboResponse_init_zero;
-    int ret = fill_combo_message(req->index, &result.combo);
-    if (ret < 0) {
-        return ret;
+    if (req->index >= zmk_runtime_combo_max_count()) {
+        return -EINVAL;
+    }
+    describe_combo(req->index, resp);
+    return 0;
+}
+
+static bool valid_positions(const uint16_t *positions, size_t count) {
+    if (count < 2 || count > CONFIG_ZMK_RUNTIME_COMBO_MAX_POSITIONS_PER_COMBO) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (positions[i] >= ZMK_KEYMAP_LEN) {
+            return false;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (positions[i] == positions[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Overwrite the given fields. Returns false if the result is not a valid combo. */
+static bool merge_combo(const cormoran_runtime_combo_ApplyComboRequest *req,
+                        struct zmk_runtime_combo_config *combo) {
+    if (combo->key_position_len == 0) {
+        combo->enabled = true;
+    }
+    if (req->key_positions_count > 0) {
+        if (!valid_positions(req->key_positions, req->key_positions_count)) {
+            return false;
+        }
+        combo->key_position_len = req->key_positions_count;
+        for (size_t i = 0; i < req->key_positions_count; i++) {
+            combo->key_positions[i] = req->key_positions[i];
+        }
+    }
+    if (req->has_behavior) {
+        combo->behavior = (struct zmk_behavior_binding){
+            .behavior_dev =
+                req->behavior.behavior_id > UINT16_MAX
+                    ? NULL
+                    : zmk_behavior_find_behavior_name_from_local_id(req->behavior.behavior_id),
+            .param1 = req->behavior.param1,
+            .param2 = req->behavior.param2,
+        };
+    }
+    if (req->has_layer_mask) {
+        combo->layer_mask = req->layer_mask;
+    }
+    if (req->has_enabled) {
+        combo->enabled = req->enabled;
+    }
+    if (req->has_timeout_ms) {
+        combo->timeout_ms = req->timeout_ms;
+    }
+    if (req->has_require_prior_idle_ms) {
+        combo->require_prior_idle_ms = req->require_prior_idle_ms;
+    }
+    if (req->has_slow_release_override) {
+        if (req->slow_release_override > _cormoran_runtime_combo_SlowReleaseOverride_MAX) {
+            return false;
+        }
+        combo->slow_release_override = slow_release_override_from_proto(req->slow_release_override);
+    }
+    return combo->key_position_len > 0 && combo->behavior.behavior_dev &&
+           zmk_behavior_validate_binding(&combo->behavior) == 0;
+}
+
+static void handle_apply_combo(const cormoran_runtime_combo_ApplyComboRequest *req,
+                               cormoran_runtime_combo_Response *resp) {
+    struct zmk_runtime_combo_config combo;
+    bool valid = req->index < zmk_runtime_combo_max_count();
+    if (valid && req->reset) {
+        valid = !(req->key_positions_count > 0 || req->has_behavior || req->has_layer_mask ||
+                  req->has_enabled || req->has_timeout_ms || req->has_require_prior_idle_ms ||
+                  req->has_slow_release_override || req->has_name);
+    } else if (valid) {
+        read_slot(req->index, &combo);
+        valid = merge_combo(req, &combo);
+    }
+    if (!valid) {
+        set_error(resp, ERROR_CODE(INVALID_ARGUMENT), "Invalid combo");
+        return;
+    }
+    if (zmk_runtime_combo_has_unsaved(req->index)) {
+        set_error(resp, ERROR_CODE(UNSAVED_CHANGES), "Save or discard the unsaved changes first");
+        return;
+    }
+    if (req->has_expected_revision &&
+        req->expected_revision != zmk_runtime_combo_revision(req->index)) {
+        set_error(resp, ERROR_CODE(CONFLICT), "The combo changed since it was read");
+        return;
     }
 
-    result.has_combo = true;
-    resp->which_response_type = cormoran_runtime_combo_Response_get_combo_tag;
-    resp->response_type.get_combo = result;
-    return 0;
+    switch (zmk_runtime_combo_store(req->index, req->reset ? NULL : &combo,
+                                    req->has_name ? req->name : NULL)) {
+    case 0:
+        describe_combo(req->index, resp);
+        break;
+    case -EIO:
+        set_error(resp, ERROR_CODE(STORAGE_FAILED), "Failed to store the combo");
+        break;
+    case -ENOTRECOVERABLE:
+        set_error(resp, ERROR_CODE(STATE_UNKNOWN), "Only a part of the combo was stored");
+        break;
+    default:
+        set_error(resp, ERROR_CODE(INVALID_ARGUMENT), "Invalid combo");
+    }
 }
 
 static int request_to_combo(const cormoran_runtime_combo_SetComboRequest *req,
@@ -239,6 +399,16 @@ static int request_to_combo(const cormoran_runtime_combo_SetComboRequest *req,
     return 0;
 }
 
+static const char *const global_keys[] = {
+    ZMK_RUNTIME_COMBO_TIMEOUT_MS_KEY,
+    ZMK_RUNTIME_COMBO_SLOW_RELEASE_KEY,
+    ZMK_RUNTIME_COMBO_REQUIRE_PRIOR_IDLE_MS_KEY,
+};
+
+static const struct zmk_custom_setting *global_setting(size_t i) {
+    return zmk_custom_setting_find(ZMK_RUNTIME_COMBO_SUBSYSTEM_ID, global_keys[i]);
+}
+
 static int handle_get_global_settings(cormoran_runtime_combo_Response *resp) {
     struct zmk_runtime_combo_global_settings settings;
     int ret = zmk_runtime_combo_read_global_settings(&settings);
@@ -253,10 +423,99 @@ static int handle_get_global_settings(cormoran_runtime_combo_Response *resp) {
     result.settings.slow_release = settings.slow_release;
     result.settings.max_combo = settings.max_combo;
     result.settings.require_prior_idle_ms = settings.require_prior_idle_ms;
+    result.settings.api_version = API_VERSION;
+    uint8_t data[5];
+    sys_put_le16(settings.timeout_ms, data);
+    sys_put_le16(settings.require_prior_idle_ms, data + 2);
+    data[4] = settings.slow_release;
+    result.settings.revision = crc32_ieee(data, sizeof(data));
+    for (size_t i = 0; i < ARRAY_SIZE(global_keys); i++) {
+        result.settings.unsaved |= zmk_custom_setting_has_unsaved_value(global_setting(i));
+    }
 
     resp->which_response_type = cormoran_runtime_combo_Response_get_global_settings_tag;
     resp->response_type.get_global_settings = result;
     return 0;
+}
+
+static int write_global(size_t i, const struct zmk_runtime_combo_global_settings *settings) {
+    int ret;
+    switch (i) {
+    case 0:
+        ret = zmk_runtime_combo_write_timeout_ms(settings->timeout_ms, true);
+        break;
+    case 1:
+        ret = zmk_runtime_combo_write_slow_release(settings->slow_release, true);
+        break;
+    default:
+        ret = zmk_runtime_combo_write_require_prior_idle_ms(settings->require_prior_idle_ms, true);
+    }
+    if (ret < 0) {
+        /* The write leaves the new value in RAM. */
+        zmk_custom_setting_discard(global_setting(i));
+    }
+    return ret;
+}
+
+static void
+handle_apply_global_settings(const cormoran_runtime_combo_ApplyGlobalSettingsRequest *req,
+                             cormoran_runtime_combo_Response *resp) {
+    struct zmk_runtime_combo_global_settings old;
+    /* This is also the answer if nothing has to change. */
+    if (zmk_runtime_combo_read_global_settings(&old) < 0 || handle_get_global_settings(resp) < 0) {
+        set_error(resp, ERROR_CODE(UNSPECIFIED), "Failed to read the settings");
+        return;
+    }
+    const cormoran_runtime_combo_GlobalSettings *current =
+        &resp->response_type.get_global_settings.settings;
+    if ((req->has_timeout_ms && (req->timeout_ms == 0 || req->timeout_ms > UINT16_MAX)) ||
+        (req->has_require_prior_idle_ms && req->require_prior_idle_ms > UINT16_MAX)) {
+        set_error(resp, ERROR_CODE(INVALID_ARGUMENT), "A value is out of range");
+        return;
+    }
+    if (current->unsaved) {
+        set_error(resp, ERROR_CODE(UNSAVED_CHANGES), "Save or discard the unsaved changes first");
+        return;
+    }
+    if (req->has_expected_revision && req->expected_revision != current->revision) {
+        set_error(resp, ERROR_CODE(CONFLICT), "The settings changed since they were read");
+        return;
+    }
+
+    struct zmk_runtime_combo_global_settings new = old;
+    if (req->has_timeout_ms) {
+        new.timeout_ms = req->timeout_ms;
+    }
+    if (req->has_slow_release) {
+        new.slow_release = req->slow_release;
+    }
+    if (req->has_require_prior_idle_ms) {
+        new.require_prior_idle_ms = req->require_prior_idle_ms;
+    }
+    const bool changed[] = {
+        new.timeout_ms != old.timeout_ms,
+        new.slow_release != old.slow_release,
+        new.require_prior_idle_ms != old.require_prior_idle_ms,
+    };
+    BUILD_ASSERT(ARRAY_SIZE(changed) == ARRAY_SIZE(global_keys));
+    for (size_t i = 0; i < ARRAY_SIZE(changed); i++) {
+        if (!changed[i] || write_global(i, &new) == 0) {
+            continue;
+        }
+        bool restored = true;
+        while (i-- > 0) {
+            restored &= !changed[i] || write_global(i, &old) == 0;
+        }
+        /* Key events may have cached a value between the write and the discard. */
+        zmk_runtime_combo_invalidate_cache();
+        set_error(resp, restored ? ERROR_CODE(STORAGE_FAILED) : ERROR_CODE(STATE_UNKNOWN),
+                  restored ? "Failed to store the settings"
+                           : "Only some of the settings were stored");
+        return;
+    }
+    if (handle_get_global_settings(resp) < 0) {
+        set_error(resp, ERROR_CODE(STATE_UNKNOWN), "Failed to read the stored settings");
+    }
 }
 
 static void set_status(cormoran_runtime_combo_Response *resp, const char *message,
@@ -392,6 +651,17 @@ static int handle_discard(cormoran_runtime_combo_Response *resp) {
     return 0;
 }
 
+static bool request_requires_unlock(pb_size_t which_request_type) {
+    switch (which_request_type) {
+    case cormoran_runtime_combo_Request_list_combos_tag:
+    case cormoran_runtime_combo_Request_get_combo_tag:
+    case cormoran_runtime_combo_Request_get_global_settings_tag:
+        return false;
+    default:
+        return true;
+    }
+}
+
 static bool runtime_combo_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
                                              pb_callback_t *encode_response) {
     cormoran_runtime_combo_Response *resp =
@@ -406,7 +676,13 @@ static bool runtime_combo_rpc_handle_request(const zmk_custom_CallRequest *raw_r
 
     if (!pb_decode(&req_stream, cormoran_runtime_combo_Request_fields, &req)) {
         LOG_WRN("Failed to decode runtime combo request: %s", PB_GET_ERROR(&req_stream));
-        set_error(resp, "Failed to decode request");
+        set_error(resp, ERROR_CODE(INVALID_ARGUMENT), "Failed to decode request");
+        return true;
+    }
+
+    if (request_requires_unlock(req.which_request_type) &&
+        zmk_studio_core_get_lock_state() != ZMK_STUDIO_CORE_LOCK_STATE_UNLOCKED) {
+        set_error(resp, ERROR_CODE(LOCKED), "Studio must be unlocked to change combos");
         return true;
     }
 
@@ -447,6 +723,17 @@ static bool runtime_combo_rpc_handle_request(const zmk_custom_CallRequest *raw_r
         break;
     case cormoran_runtime_combo_Request_reset_combo_tag:
         ret = handle_reset_combo(&req.request_type.reset_combo, resp);
+        break;
+    case cormoran_runtime_combo_Request_apply_combo_tag:
+        /* The response has the result. Do not also notify about each record. */
+        zmk_custom_settings_notify_suppress_begin();
+        handle_apply_combo(&req.request_type.apply_combo, resp);
+        zmk_custom_settings_notify_suppress_end();
+        break;
+    case cormoran_runtime_combo_Request_apply_global_settings_tag:
+        zmk_custom_settings_notify_suppress_begin();
+        handle_apply_global_settings(&req.request_type.apply_global_settings, resp);
+        zmk_custom_settings_notify_suppress_end();
         break;
     default:
         ret = -ENOTSUP;

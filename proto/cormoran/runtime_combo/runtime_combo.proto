@@ -41,6 +41,12 @@ message Combo {
     uint32 require_prior_idle_ms = 10;
     SlowReleaseOverride slow_release_override = 11;
     ComboSource source = 12;
+
+    // This fork numbers its additions from 50, clear of upstream's sequence.
+    // Only GetCombo fills these in. Equal revisions mean equal combos.
+    uint32 revision = 50;
+    // Another request changed this combo in RAM without saving it.
+    bool unsaved = 51;
 }
 
 message GlobalSettings {
@@ -49,10 +55,19 @@ message GlobalSettings {
     uint32 max_combo = 3;
     // 0 disables the require-prior-idle guard.
     uint32 require_prior_idle_ms = 4;
+
+    // 0 or absent: firmware without the Apply requests, error codes and revisions.
+    uint32 api_version = 50;
+    // These two cover the settings above, not the combos.
+    uint32 revision = 51;
+    bool unsaved = 52;
 }
 
 message ListCombosRequest {}
 
+// Since api_version 1, every slot has an answer. An unused one has no key
+// positions. A combo whose behavior is not in this firmware has behavior_id 0. A
+// stored combo that this firmware cannot read has a source but no key positions.
 message GetComboRequest { uint32 index = 1; }
 
 message SetComboRequest {
@@ -101,6 +116,36 @@ message SetRequirePriorIdleMsRequest {
     bool persist = 2;
 }
 
+// Since api_version 1. Stores one combo, or changes nothing. Answers with the
+// resulting GetComboResponse. Unset fields and empty key_positions stay as they
+// are. An unused slot needs key_positions and behavior, and is enabled unless
+// stated otherwise. Changes to this combo that another request left unsaved must
+// be saved or discarded first.
+message ApplyComboRequest {
+    uint32 index = 1;
+    // Combo.revision the change is based on. If unset, skips the conflict check.
+    optional uint32 expected_revision = 2;
+    repeated uint32 key_positions = 3;
+    BehaviorBinding behavior = 4;
+    optional uint32 layer_mask = 5;
+    optional bool enabled = 6;
+    optional uint32 timeout_ms = 7;
+    optional uint32 require_prior_idle_ms = 8;
+    optional SlowReleaseOverride slow_release_override = 9;
+    optional string name = 10;
+    // Like ResetComboRequest. Not together with the fields above from key_positions on.
+    bool reset = 11;
+}
+
+// Since api_version 1. Stores the given global settings, or changes nothing.
+// Answers with the resulting GetGlobalSettingsResponse.
+message ApplyGlobalSettingsRequest {
+    optional uint32 expected_revision = 1;
+    optional uint32 timeout_ms = 2;
+    optional bool slow_release = 3;
+    optional uint32 require_prior_idle_ms = 4;
+}
+
 message SaveRequest {}
 
 message DiscardRequest {}
@@ -119,6 +164,8 @@ message Request {
         DiscardRequest discard = 10;
         SetRequirePriorIdleMsRequest set_require_prior_idle_ms = 11;
         ResetComboRequest reset_combo = 12;
+        ApplyComboRequest apply_combo = 50;
+        ApplyGlobalSettingsRequest apply_global_settings = 51;
     }
 }
 
@@ -133,7 +180,24 @@ message StatusResponse {
     string message = 2;
 }
 
-message ErrorResponse { string message = 1; }
+// The numbers match ErrorCode in the rokibo__trackball subsystem.
+enum ErrorCode {
+    ERROR_CODE_UNSPECIFIED = 0;
+    ERROR_CODE_LOCKED = 1;
+    ERROR_CODE_INVALID_ARGUMENT = 2;
+    ERROR_CODE_CONFLICT = 3;
+    ERROR_CODE_UNSAVED_CHANGES = 4;
+    ERROR_CODE_UNSUPPORTED = 5;
+    ERROR_CODE_STORAGE_FAILED = 6;
+    ERROR_CODE_STATE_UNKNOWN = 7;
+    ERROR_CODE_PERIPHERAL_UNAVAILABLE = 8;
+}
+
+message ErrorResponse {
+    // For logs. Clients decide by code.
+    string message = 1;
+    ErrorCode code = 50;
+}
 
 message Response {
     oneof response_type {

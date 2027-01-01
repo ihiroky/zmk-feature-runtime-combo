@@ -1,0 +1,2 @@
+s/.*FAIL:/FAIL:/p
+s/.*PASS:/PASS:/p
