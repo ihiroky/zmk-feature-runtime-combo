@@ -61,6 +61,21 @@ int zmk_runtime_combo_write_slow_release(bool slow_release, bool persist);
 int zmk_runtime_combo_write_require_prior_idle_ms(uint16_t require_prior_idle_ms, bool persist);
 int zmk_runtime_combo_delete(uint32_t index, bool persist);
 
+/* Store the content and the name of one slot, or change nothing. Changes that
+ * are not saved yet in other slots stay that way. Without a combo, this resets
+ * the slot like zmk_runtime_combo_reset(). A NULL name keeps the current one.
+ * Returns -EIO if storing failed and the slot has its previous value, or
+ * -ENOTRECOVERABLE if that could not be restored. Other errors report an
+ * invalid argument. */
+int zmk_runtime_combo_store(uint32_t index, const struct zmk_runtime_combo_config *combo,
+                            const char *name);
+/* Opaque value derived from the stored content and name of a slot. */
+uint32_t zmk_runtime_combo_revision(uint32_t index);
+/* True if the slot has a change in RAM that is not saved. */
+bool zmk_runtime_combo_has_unsaved(uint32_t index);
+/* True if zmk_runtime_combo_delete() removed the slot's combo. */
+bool zmk_runtime_combo_is_deleted(uint32_t index);
+
 /* Number of combo slots with a compile-time default (0 if the
  * cormoran,runtime-combo-defaults devicetree node is absent). */
 uint32_t zmk_runtime_combo_default_count(void);

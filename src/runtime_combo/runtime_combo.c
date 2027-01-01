@@ -13,6 +13,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 #include <zephyr/sys/util.h>
 
 #include <cormoran/runtime_combo/runtime_combo.h>
@@ -236,11 +237,15 @@ static struct zmk_runtime_combo_global_settings runtime_combo_global_cache;
 static bool runtime_combo_global_cache_valid;
 
 /* Pending keys need full events for replay. Once a combo fires, only the
- * matched positions are needed to consume releases. Keep them independently
- * of the editable combo cache, using the same 16-bit range as its positions. */
+ * matched positions are needed to consume releases. Keep them, and what the
+ * release has to do, independently of the editable combo cache: the combo may
+ * change while it is held, and its release must end the binding it pressed. */
 struct runtime_combo_active {
     uint8_t combo_idx;
     uint8_t remaining;
+    bool slow_release;
+    bool released;
+    struct zmk_behavior_binding behavior;
     uint16_t positions[CONFIG_ZMK_RUNTIME_COMBO_MAX_POSITIONS_PER_COMBO];
 };
 
@@ -457,7 +462,7 @@ static int combo_to_packed(const struct zmk_runtime_combo_config *combo,
     return 0;
 }
 
-static int read_combo(uint32_t index, struct zmk_runtime_combo_config *combo, bool for_cache) {
+int zmk_runtime_combo_read(uint32_t index, struct zmk_runtime_combo_config *combo) {
     if (!combo || index >= CONFIG_ZMK_RUNTIME_COMBO_MAX_COMBOS) {
         return -EINVAL;
     }
@@ -492,17 +497,9 @@ static int read_combo(uint32_t index, struct zmk_runtime_combo_config *combo, bo
         return ret;
     }
     if (value.bytes_value[1] & RUNTIME_COMBO_FLAG_DELETED) {
-        /* A held key still needs its original binding for the release event. */
-        if (!for_cache) {
-            return -ENOENT;
-        }
-        combo->enabled = false;
+        return -ENOENT;
     }
     return read_combo_behavior(index, &combo->behavior);
-}
-
-int zmk_runtime_combo_read(uint32_t index, struct zmk_runtime_combo_config *combo) {
-    return read_combo(index, combo, false);
 }
 
 int zmk_runtime_combo_read_name(uint32_t index, char *name, size_t name_size) {
@@ -541,15 +538,22 @@ int zmk_runtime_combo_read_name(uint32_t index, char *name, size_t name_size) {
     return 0;
 }
 
+/* Studio requests change combos on a thread that key events can interrupt. Do
+ * not let them see a partly written entry. */
+static void cache_replace(uint32_t index, const struct runtime_combo_cache_entry *entry) {
+    k_sched_lock();
+    runtime_combo_cache[index] = *entry;
+    k_sched_unlock();
+}
+
 static void runtime_combo_cache_rebuild_slot(uint32_t index) {
-    struct runtime_combo_cache_entry *entry = &runtime_combo_cache[index];
     struct zmk_runtime_combo_config combo;
-    if (read_combo(index, &combo, true) < 0) {
-        *entry = (struct runtime_combo_cache_entry){.valid = false};
+    if (zmk_runtime_combo_read(index, &combo) < 0) {
+        cache_replace(index, &(struct runtime_combo_cache_entry){.valid = false});
         return;
     }
 
-    *entry = (struct runtime_combo_cache_entry){
+    struct runtime_combo_cache_entry entry = {
         .valid = true,
         .enabled = combo.enabled,
         .key_position_len = combo.key_position_len,
@@ -560,8 +564,9 @@ static void runtime_combo_cache_rebuild_slot(uint32_t index) {
         .slow_release_override = combo.slow_release_override,
     };
     for (uint8_t i = 0; i < combo.key_position_len; i++) {
-        entry->key_positions[i] = (uint16_t)combo.key_positions[i];
+        entry.key_positions[i] = (uint16_t)combo.key_positions[i];
     }
+    cache_replace(index, &entry);
 }
 
 static void runtime_combo_cache_rebuild_all(void) {
@@ -834,6 +839,163 @@ int zmk_runtime_combo_reset(uint32_t index) {
     return ret;
 }
 
+/* The stored records of one slot, in the order a changed combo is written. The
+ * body comes last because a slot without one does nothing, so a new combo that
+ * is cut off by a power loss stays inactive. */
+enum { RECORD_BEHAVIOR, RECORD_NAME, RECORD_BODY, RECORD_COUNT };
+
+static const struct zmk_custom_setting *record_setting(size_t record, uint32_t index) {
+    /* The pointer is only good until other elements are looked up. */
+    switch (record) {
+    case RECORD_BEHAVIOR:
+        return behavior_setting(index);
+    case RECORD_NAME:
+        return name_setting(index);
+    default:
+        return combo_setting(index);
+    }
+}
+
+static struct zmk_custom_setting_value read_record(size_t record, uint32_t index) {
+    static const enum zmk_custom_setting_value_type types[] = {
+        [RECORD_BEHAVIOR] = ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR,
+        [RECORD_NAME] = ZMK_CUSTOM_SETTING_VALUE_TYPE_STRING,
+        [RECORD_BODY] = ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES,
+    };
+    struct zmk_custom_setting_value value;
+    if (zmk_custom_setting_read(record_setting(record, index), &value) < 0) {
+        /* The array has not grown this far. */
+        value = (struct zmk_custom_setting_value){.type = types[record]};
+    }
+    return value;
+}
+
+static bool record_equals(const struct zmk_custom_setting_value *a,
+                          const struct zmk_custom_setting_value *b) {
+    if (a->type == ZMK_CUSTOM_SETTING_VALUE_TYPE_BEHAVIOR) {
+        return a->behavior_value.behavior_id == b->behavior_value.behavior_id &&
+               a->behavior_value.param1 == b->behavior_value.param1 &&
+               a->behavior_value.param2 == b->behavior_value.param2;
+    }
+    return a->size == b->size && memcmp(a->bytes_value, b->bytes_value, a->size) == 0;
+}
+
+bool zmk_runtime_combo_is_deleted(uint32_t index) {
+    const struct zmk_custom_setting_value body = read_record(RECORD_BODY, index);
+    return body.size > 1 && (body.bytes_value[1] & RUNTIME_COMBO_FLAG_DELETED);
+}
+
+uint32_t zmk_runtime_combo_revision(uint32_t index) {
+    const struct zmk_custom_setting_value body = read_record(RECORD_BODY, index);
+    uint32_t crc = crc32_ieee(body.bytes_value, body.size);
+    if (body.size > 0) {
+        /* The stored ID, so that a behavior this firmware lacks counts too. An
+         * empty slot may have one left over, which means nothing. */
+        const struct zmk_custom_setting_value behavior = read_record(RECORD_BEHAVIOR, index);
+        uint8_t data[3 * sizeof(uint32_t)];
+        put_u32(data, behavior.behavior_value.behavior_id);
+        put_u32(data + 4, behavior.behavior_value.param1);
+        put_u32(data + 8, behavior.behavior_value.param2);
+        crc = crc32_ieee_update(crc, data, sizeof(data));
+    }
+    const struct zmk_custom_setting_value name = read_record(RECORD_NAME, index);
+    return crc32_ieee_update(crc, (const uint8_t *)name.string_value, name.size);
+}
+
+bool zmk_runtime_combo_has_unsaved(uint32_t index) {
+    for (size_t i = 0; i < RECORD_COUNT; i++) {
+        if (zmk_custom_setting_has_unsaved_value(record_setting(i, index))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool same_combo(const struct zmk_custom_setting_value *body,
+                       const struct zmk_behavior_binding *behavior,
+                       const struct zmk_runtime_combo_config *current) {
+    struct zmk_custom_setting_value current_body;
+    return combo_to_packed(current, &current_body) == 0 && record_equals(body, &current_body) &&
+           strcmp(behavior->behavior_dev, current->behavior.behavior_dev) == 0 &&
+           behavior->param1 == current->behavior.param1 &&
+           behavior->param2 == current->behavior.param2;
+}
+
+int zmk_runtime_combo_store(uint32_t index, const struct zmk_runtime_combo_config *combo,
+                            const char *name) {
+    if (index >= CONFIG_ZMK_RUNTIME_COMBO_MAX_COMBOS) {
+        return -EINVAL;
+    }
+
+    struct zmk_custom_setting_value old[RECORD_COUNT];
+    struct zmk_custom_setting_value new[RECORD_COUNT];
+    for (size_t i = 0; i < RECORD_COUNT; i++) {
+        old[i] = new[i] = read_record(i, index);
+    }
+
+    if (combo) {
+        if (!combo->behavior.behavior_dev) {
+            return -ENODEV;
+        }
+        int ret = zmk_behavior_validate_binding(&combo->behavior);
+        if (ret == 0) {
+            ret = combo_to_packed(combo, &new[RECORD_BODY]);
+        }
+        if (ret < 0) {
+            return ret;
+        }
+        struct zmk_runtime_combo_config current;
+        if (zmk_runtime_combo_read(index, &current) == 0 && current.key_position_len > 0 &&
+            same_combo(&new[RECORD_BODY], &combo->behavior, &current)) {
+            /* Do not turn an unchanged compile-time default into a stored combo. */
+            new[RECORD_BODY] = old[RECORD_BODY];
+        } else {
+            new[RECORD_BEHAVIOR].behavior_value = (struct zmk_custom_setting_behavior_value){
+                .behavior_id = zmk_behavior_get_local_id(combo->behavior.behavior_dev),
+                .param1 = combo->behavior.param1,
+                .param2 = combo->behavior.param2,
+            };
+        }
+    } else {
+        new[RECORD_BODY] = RUNTIME_COMBO_EMPTY_BYTES;
+        name = "";
+    }
+    if (name) {
+        struct zmk_custom_setting_value *value = &new[RECORD_NAME];
+        size_t size = strlen(name);
+        if (size >= CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE) {
+            return -EINVAL;
+        }
+        memcpy(value->string_value, name, size + 1);
+        value->size = size;
+    }
+
+    int ret = 0;
+    size_t stored = 0;
+    for (; stored < RECORD_COUNT; stored++) {
+        /* Resetting starts with the body, which makes the slot inactive. */
+        size_t i = combo ? stored : RECORD_COUNT - 1 - stored;
+        if (!record_equals(&old[i], &new[i])) {
+            ret = zmk_custom_setting_store_array_element(record_setting(i, index), &new[i]);
+            if (ret < 0) {
+                break;
+            }
+        }
+    }
+    bool restored = true;
+    while (ret < 0 && stored-- > 0) {
+        size_t i = combo ? stored : RECORD_COUNT - 1 - stored;
+        /* A slot without a body has no behavior to restore, and ID 0 cannot be stored. */
+        bool unused = i == RECORD_BEHAVIOR && old[RECORD_BODY].size == 0;
+        if (!unused && !record_equals(&old[i], &new[i]) &&
+            zmk_custom_setting_store_array_element(record_setting(i, index), &old[i]) < 0) {
+            restored = false;
+        }
+    }
+    runtime_combo_cache_rebuild_slot(index);
+    return ret == 0 ? 0 : restored ? -EIO : -ENOTRECOVERABLE;
+}
+
 static bool combo_contains_position(const struct zmk_runtime_combo_config *combo,
                                     int32_t position) {
     for (uint8_t i = 0; i < combo->key_position_len; i++) {
@@ -1055,7 +1217,7 @@ static int press_combo_behavior(uint32_t combo_idx, const struct zmk_runtime_com
     return zmk_behavior_invoke_binding(&combo->behavior, event, true);
 }
 
-static int release_combo_behavior(uint32_t combo_idx, const struct zmk_runtime_combo_config *combo,
+static int release_combo_behavior(uint32_t combo_idx, const struct zmk_behavior_binding *behavior,
                                   int64_t timestamp) {
     struct zmk_behavior_binding_event event = {
         .position = ZMK_VIRTUAL_KEY_POSITION_COMBO(ZMK_COMBOS_LEN + combo_idx),
@@ -1064,10 +1226,11 @@ static int release_combo_behavior(uint32_t combo_idx, const struct zmk_runtime_c
         .source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
 #endif
     };
-    return zmk_behavior_invoke_binding(&combo->behavior, event, false);
+    return zmk_behavior_invoke_binding(behavior, event, false);
 }
 
-static bool store_active_combo(uint32_t combo_idx, uint8_t count) {
+static bool store_active_combo(uint32_t combo_idx, const struct zmk_runtime_combo_config *combo,
+                               uint8_t count) {
     if (active_combo_count >= CONFIG_ZMK_COMBO_MAX_PRESSED_COMBOS) {
         LOG_WRN("Unable to store runtime combo; active combo limit reached");
         return false;
@@ -1076,6 +1239,10 @@ static bool store_active_combo(uint32_t combo_idx, uint8_t count) {
     struct runtime_combo_active *active = &active_combos[active_combo_count++];
     active->combo_idx = combo_idx;
     active->remaining = count;
+    struct zmk_runtime_combo_global_settings global = runtime_combo_cached_global_settings();
+    active->slow_release = effective_slow_release(combo, &global);
+    active->released = false;
+    active->behavior = combo->behavior;
     for (uint8_t i = 0; i < count; i++) {
         active->positions[i] = pending_keys[i].data.position;
     }
@@ -1084,7 +1251,7 @@ static bool store_active_combo(uint32_t combo_idx, uint8_t count) {
 
 static int activate_combo(uint32_t combo_idx, const struct zmk_runtime_combo_config *combo) {
     int64_t timestamp = pending_keys[0].data.timestamp;
-    if (!store_active_combo(combo_idx, pending_count)) {
+    if (!store_active_combo(combo_idx, combo, pending_count)) {
         cleanup_pending();
         return ZMK_EV_EVENT_CAPTURED;
     }
@@ -1110,7 +1277,7 @@ static void finish_pending_and_activate(uint32_t combo_idx,
     }
 
     int64_t timestamp = pending_keys[0].data.timestamp;
-    bool active = store_active_combo(combo_idx, combo_len);
+    bool active = store_active_combo(combo_idx, combo, combo_len);
     pending_count = 0;
     k_work_cancel_delayable(&timeout_task);
     timeout_task_timeout_at = 0;
@@ -1186,12 +1353,6 @@ static void deactivate_combo(uint8_t active_combo_index) {
 static bool release_combo_key(int32_t position, int64_t timestamp) {
     for (uint8_t active_idx = 0; active_idx < active_combo_count; active_idx++) {
         struct runtime_combo_active *active = &active_combos[active_idx];
-        struct zmk_runtime_combo_config combo;
-        if (runtime_combo_cache_read(active->combo_idx, &combo) < 0) {
-            deactivate_combo(active_idx);
-            return true;
-        }
-
         uint8_t i = 0;
         while (i < active->remaining && active->positions[i] != position) {
             i++;
@@ -1201,14 +1362,12 @@ static bool release_combo_key(int32_t position, int64_t timestamp) {
         }
 
         /* Releases may arrive in any order. Fill the gap with the last key. */
-        bool all_keys_pressed = active->remaining == combo.key_position_len;
         active->remaining--;
         active->positions[i] = active->positions[active->remaining];
         bool all_keys_released = active->remaining == 0;
-        struct zmk_runtime_combo_global_settings global = runtime_combo_cached_global_settings();
-        bool slow_release = effective_slow_release(&combo, &global);
-        if ((slow_release && all_keys_released) || (!slow_release && all_keys_pressed)) {
-            release_combo_behavior(active->combo_idx, &combo, timestamp);
+        if (!active->released && (!active->slow_release || all_keys_released)) {
+            active->released = true;
+            release_combo_behavior(active->combo_idx, &active->behavior, timestamp);
         }
         if (all_keys_released) {
             deactivate_combo(active_idx);

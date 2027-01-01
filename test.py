@@ -65,7 +65,14 @@ class WestCommandsTests(unittest.TestCase):
         platform.system() == "Linux", "zmk-test is only supported on Linux"
     )
     def test_zmk_test(self):
-        for test_case in ("test", "studio", "overrides", "defaults", "discard"):
+        for test_case in (
+            "test",
+            "studio",
+            "overrides",
+            "defaults",
+            "discard",
+            "apply",
+        ):
             test_build_dir = self.BUILD_DIR / THIS_DIR.name / test_case
             shutil.rmtree(test_build_dir, ignore_errors=True)
 
@@ -112,7 +119,7 @@ class WestCommandsTests(unittest.TestCase):
                         "CONFIG_ZMK_RUNTIME_COMBO_STUDIO_RPC=y",
                         "CONFIG_ZMK_CUSTOM_SETTINGS=y",
                         "CONFIG_ZMK_CUSTOM_SETTINGS_STUDIO_RPC=y",
-                        "CONFIG_ZMK_STUDIO_RPC_RX_BUF_SIZE=128",
+                        "CONFIG_ZMK_STUDIO_RPC_RX_BUF_SIZE=192",
                         "CONFIG_ZMK_LOW_PRIORITY_THREAD_STACK_SIZE=2048",
                     ],
                     device=[],
@@ -192,8 +199,9 @@ class WestCommandsTests(unittest.TestCase):
         ram = int(rows["_image_ram_size"][2])
         active = int(rows["active_combos"][3]) if "active_combos" in rows else 0
         print(f"{zephyr_dir.parent.name} RAM {ram} B (held combos {active} B)")
-        # tester_xiao allows four simultaneous combos of 16 positions.
-        self.assertLessEqual(active, 4 * (2 + 16 * 2))
+        # tester_xiao allows four simultaneous combos of 16 positions, each with
+        # the binding to release.
+        self.assertLessEqual(active, 4 * (4 + 16 + 16 * 2))
 
     def _run_zmk_test_case(self, test_case: str, build_dir: Path):
         test_path = THIS_DIR / "tests" / test_case

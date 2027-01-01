@@ -38,7 +38,7 @@ If local firmware changes a combo during a list request, retry the request
 to read the new settings.
 
 `CONFIG_ZMK_COMBO_MAX_PRESSED_COMBOS` sets the simultaneous hold limit.
-Each held combo uses two bytes plus two bytes per allowed position
+Each held combo uses 20 bytes plus two bytes per allowed position
 (`CONFIG_ZMK_RUNTIME_COMBO_MAX_POSITIONS_PER_COMBO`). Pending keys keep
 their original events until a combo wins or the keys are replayed.
 
@@ -125,6 +125,22 @@ ends up firing always uses only its own positions; any positions pressed while
 waiting on a longer candidate are replayed as normal key presses if that
 candidate never completes.
 
+## Changing a combo with one request
+
+This fork adds `ApplyCombo` and `ApplyGlobalSettings`. Each one checks and stores
+a whole combo, or the three global settings, or changes nothing. They need the
+fork of `zmk-feature-custom-settings` that `west.yml` names.
+
+- `GetGlobalSettings` reports `api_version`, which is 0 or absent without them.
+- `GetCombo` answers for every slot and reports a `revision`. Send it back as
+  `expected_revision` to get `CONFLICT` if the combo changed in the meantime.
+- Errors have a `code`. Every request that changes something needs Studio to be
+  unlocked, including the older ones. Reading works while it is locked.
+- The largest request takes 185 bytes, so the build fails if the request payload
+  is limited to fewer.
+
+A combo that changes while it is held still releases what it pressed.
+
 ## User Guide
 
 1. Add the module to `config/west.yml`.
@@ -134,9 +150,11 @@ candidate never completes.
      remotes:
        - name: cormoran
          url-base: https://github.com/cormoran
+       - name: ihiroky
+         url-base: https://github.com/ihiroky
      projects:
        - name: zmk-feature-runtime-combo
-         remote: cormoran
+         remote: ihiroky
          revision: main
          import: true
        - name: zmk
@@ -157,8 +175,7 @@ candidate never completes.
    # Required for the custom Studio RPC Web UI
    CONFIG_ZMK_STUDIO=y
    CONFIG_ZMK_RUNTIME_COMBO_STUDIO_RPC=y
-   CONFIG_ZMK_STUDIO_RPC_RX_BUF_SIZE=128
-   CONFIG_ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_REQUEST_PAYLOAD_MAX_BYTES=96
+   CONFIG_ZMK_STUDIO_RPC_RX_BUF_SIZE=192
    CONFIG_ZMK_LOW_PRIORITY_THREAD_STACK_SIZE=2048
    ```
 

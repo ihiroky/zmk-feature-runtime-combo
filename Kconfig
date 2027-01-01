@@ -1,6 +1,7 @@
 config ZMK_RUNTIME_COMBO
     bool "Enable runtime combo"
     select SETTINGS
+    select CRC
     select ZMK_CUSTOM_SETTINGS
     select ZMK_BEHAVIOR_LOCAL_IDS
     help
@@ -48,5 +49,9 @@ config ZMK_RUNTIME_COMBO_TEST
 config ZMK_RUNTIME_COMBO_TEST_DISCARD
     bool "Exercise zmk_runtime_combo_invalidate_cache() in the self-test setup"
     depends on ZMK_RUNTIME_COMBO_TEST
+
+config ZMK_RUNTIME_COMBO_TEST_APPLY
+    bool "Run the test of the Apply requests"
+    depends on ZMK_RUNTIME_COMBO_STUDIO_RPC
 
 endif
