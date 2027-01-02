@@ -229,8 +229,9 @@ struct runtime_combo_cache_entry {
 static struct runtime_combo_cache_entry runtime_combo_cache[CONFIG_ZMK_RUNTIME_COMBO_MAX_COMBOS];
 /* SYS_INIT runs before main() calls settings_load(), so an eager cache build
  * at init would only ever see compile-time defaults. Instead the cache is
- * built lazily on the first real position event, which is guaranteed to
- * happen after settings_load() completes. */
+ * built lazily on a position event. That can still precede settings_load():
+ * the mock kscan of a dongle sends one during boot. So the cache is built
+ * again once the settings are loaded. */
 static bool runtime_combo_cache_ready;
 
 static struct zmk_runtime_combo_global_settings runtime_combo_global_cache;
@@ -1567,8 +1568,6 @@ static int position_state_changed_listener(const zmk_event_t *eh) {
 #if IS_ENABLED(CONFIG_ZMK_RUNTIME_COMBO_TEST)
     runtime_combo_test_setup();
 #endif
-    /* First real position event is guaranteed to run after main() calls
-     * settings_load(), unlike any SYS_INIT hook. */
     runtime_combo_cache_ensure_ready();
     return data->state ? position_state_down(data) : position_state_up(data);
 }
@@ -1594,12 +1593,17 @@ static int runtime_combo_listener(const zmk_event_t *eh) {
     if (as_zmk_keycode_state_changed(eh) != NULL) {
         return keycode_state_changed_listener(eh);
     }
+    if (as_zmk_custom_settings_initialized(eh) != NULL) {
+        /* Not rebuilt here: behaviors may get their local IDs only after this. */
+        runtime_combo_cache_ready = false;
+    }
     return ZMK_EV_EVENT_BUBBLE;
 }
 
 ZMK_LISTENER(runtime_combo, runtime_combo_listener);
 ZMK_SUBSCRIPTION(runtime_combo, zmk_position_state_changed);
 ZMK_SUBSCRIPTION(runtime_combo, zmk_keycode_state_changed);
+ZMK_SUBSCRIPTION(runtime_combo, zmk_custom_settings_initialized);
 
 static int runtime_combo_init(void) {
     k_work_init_delayable(&timeout_task, combo_timeout_handler);
