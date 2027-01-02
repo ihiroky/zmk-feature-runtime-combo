@@ -592,8 +592,47 @@ static void test_change_while_held(void) {
     report("change while held");
 }
 
+/* A combo stored before this boot, and a key event before the settings are loaded. ZMK's mock
+ * kscan, which dongles use, sends one. */
+static int store_boot_combo(void) {
+    static const char id[] = "key_press";
+    const uint32_t size = 1;
+    /* Enabled, on positions 2 and 3 in all layers. */
+    const char body[16] = {4, 1, 2, [12] = 2, [14] = 3};
+    char behavior[6];
+    sys_put_le16(1, (uint8_t *)behavior);
+    sys_put_le32(E, (uint8_t *)behavior + 2);
+    store_save(NULL, "behavior/local_id/1", id, sizeof(id) - 1);
+    store_save(NULL, STORAGE_PREFIX "combos/_size", (const char *)&size, sizeof(size));
+    store_save(NULL, STORAGE_PREFIX "combos/0", body, sizeof(body));
+    store_save(NULL, STORAGE_PREFIX "behaviors/_size", (const char *)&size, sizeof(size));
+    store_save(NULL, STORAGE_PREFIX "behaviors/0", behavior, sizeof(behavior));
+    press(0, false);
+    return 0;
+}
+
+SYS_INIT(store_boot_combo, APPLICATION, 99);
+
+static void test_boot(void) {
+    held_count = 0;
+    press(2, true);
+    press(3, true);
+    EXPECT(held_count == 1 && held == (E & 0xffff));
+    press(2, false);
+    press(3, false);
+    EXPECT(held_count == 0);
+    for (size_t i = 0; i < ARRAY_SIZE(records); i++) {
+        if (strncmp(records[i].name, STORAGE_PREFIX, strlen(STORAGE_PREFIX)) == 0) {
+            records[i] = (struct record){0};
+        }
+    }
+    reload();
+    report("stored combo after an early key event");
+}
+
 static void run(struct k_work *work) {
     key_press = zmk_behavior_get_local_id("key_press");
+    test_boot();
     test_locked();
     test_apply();
     test_invalid();
